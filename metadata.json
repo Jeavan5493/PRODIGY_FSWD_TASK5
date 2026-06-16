@@ -1,0 +1,6 @@
+{
+  "name": "CanvasSocial",
+  "description": "An interactive social workspace for sharing concepts, creative media, tagging, and following peers with real-time notifications.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

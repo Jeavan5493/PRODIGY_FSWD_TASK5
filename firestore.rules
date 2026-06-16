@@ -1,0 +1,176 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Catch-All Deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Hardened Global Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    // Protect against oversized ID string attacks and bad characters
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // --- Entity Specific Validators ---
+
+    // 1. User profile shape validation (optimized map key existence)
+    function isValidUser(data) {
+      return data.uid is string &&
+             data.uid.size() <= 128 &&
+             data.displayName is string &&
+             data.displayName.size() <= 150 &&
+             data.username is string &&
+             data.username.size() >= 3 &&
+             data.username.size() <= 100 &&
+             (!('bio' in data) || data.bio == null || (data.bio is string && data.bio.size() <= 1000)) &&
+             (!('photoURL' in data) || data.photoURL == null || data.photoURL == "" || (data.photoURL is string && data.photoURL.size() <= 2000)) &&
+             (!('followersCount' in data) || data.followersCount is int) &&
+             (!('followingCount' in data) || data.followingCount is int);
+    }
+
+    // 2. Post shape validation
+    function isValidPost(data) {
+      return data.postId is string &&
+             data.postId.size() <= 128 &&
+             data.authorId is string &&
+             data.authorId.size() <= 128 &&
+             data.authorName is string &&
+             data.authorName.size() <= 150 &&
+             data.authorUsername is string &&
+             data.content is string &&
+             data.content.size() <= 50000 &&
+             (!('authorPhoto' in data) || data.authorPhoto == null || data.authorPhoto == "" || (data.authorPhoto is string && data.authorPhoto.size() <= 2000)) &&
+             (!('mediaUrl' in data) || data.mediaUrl == null || data.mediaUrl == "" || (data.mediaUrl is string && data.mediaUrl.size() <= 2000000)) &&
+             (!('mediaType' in data) || data.mediaType == null || data.mediaType == "" || (data.mediaType is string && data.mediaType.size() <= 100)) &&
+             (!('tags' in data) || data.tags == null || (data.tags is list && data.tags.size() <= 100)) &&
+             (!('likesCount' in data) || data.likesCount is int) &&
+             (!('commentsCount' in data) || data.commentsCount is int);
+    }
+
+    // 3. Like shape validation
+    function isValidLike(data) {
+      return data.userId is string && data.userId.size() <= 128;
+    }
+
+    // 4. Comment shape validation
+    function isValidComment(data) {
+      return data.commentId is string &&
+             data.commentId.size() <= 128 &&
+             data.postId is string &&
+             data.postId.size() <= 128 &&
+             data.authorId is string &&
+             data.authorId.size() <= 128 &&
+             data.authorName is string &&
+             data.authorName.size() <= 150 &&
+             (!('authorPhoto' in data) || data.authorPhoto == null || data.authorPhoto == "" || (data.authorPhoto is string && data.authorPhoto.size() <= 2000)) &&
+             data.content is string &&
+             data.content.size() <= 2000;
+    }
+
+    // 5. Follow shape validation
+    function isValidFollow(data) {
+      return data.followerId is string &&
+             data.followerId.size() <= 128 &&
+             data.followingId is string &&
+             data.followingId.size() <= 128;
+    }
+
+    // 6. Notification shape validation
+    function isValidNotification(data) {
+      return data.notificationId is string &&
+             data.notificationId.size() <= 128 &&
+             data.userId is string &&
+             data.userId.size() <= 128 &&
+             data.actorId is string &&
+             data.actorId.size() <= 128 &&
+             data.actorName is string &&
+             data.actorName.size() <= 150 &&
+             (!('actorPhoto' in data) || data.actorPhoto == null || data.actorPhoto == "" || (data.actorPhoto is string && data.actorPhoto.size() <= 2000)) &&
+             data.type is string &&
+             data.type.size() <= 100 &&
+             (!('postId' in data) || data.postId == null || (data.postId is string && data.postId.size() <= 128)) &&
+             (!('commentId' in data) || data.commentId == null || (data.commentId is string && data.commentId.size() <= 128)) &&
+             data.isRead is bool;
+    }
+
+    // --- COLLECTION RULES MATCHES ---
+
+    // 1. Users Collection
+    match /users/{userId} {
+      allow read: if isSignedIn();
+      allow create: if isOwner(userId) && isValidUser(incoming());
+      
+      // Split Tiers update:
+      // Owners can update profile info, followingCount, followersCount (in case of override)
+      // Non-owners (signed-in) can ONLY increment/decrement the followersCount field when following
+      allow update: if isSignedIn() && isValidUser(incoming()) && (
+        (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'bio', 'username', 'followingCount', 'followersCount'])) ||
+        (!isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['followersCount']))
+      );
+    }
+
+    // 2. Posts Collection
+    match /posts/{postId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && isValidId(postId) && incoming().authorId == request.auth.uid && isValidPost(incoming());
+      allow delete: if isSignedIn() && existing().authorId == request.auth.uid;
+      allow update: if isSignedIn() && isValidPost(incoming()) && (
+        // Action A: Creator edits their post text, tags, or media
+        (existing().authorId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['content', 'tags', 'mediaUrl', 'mediaType'])) ||
+        // Action B: Someone likes or unlikes post (increments likesCount)
+        incoming().diff(existing()).affectedKeys().hasOnly(['likesCount']) ||
+        // Action C: Someone comments on post (increments commentsCount)
+        incoming().diff(existing()).affectedKeys().hasOnly(['commentsCount']) ||
+        // Action D: Combo (likesCount + commentsCount updates)
+        incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'commentsCount'])
+      );
+
+      // likes Subcollection
+      match /likes/{userId} {
+        allow read: if isSignedIn();
+        allow create, delete: if isOwner(userId) && isValidLike(incoming());
+      }
+
+      // comments Subcollection
+      match /comments/{commentId} {
+        allow read: if isSignedIn();
+        allow create: if isSignedIn() && incoming().authorId == request.auth.uid && isValidComment(incoming());
+        allow delete: if isSignedIn() && existing().authorId == request.auth.uid;
+      }
+    }
+
+    // 3. Follows Collection
+    match /follows/{followId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && incoming().followerId == request.auth.uid && isValidFollow(incoming());
+      allow delete: if isSignedIn() && existing().followerId == request.auth.uid;
+    }
+
+    // 4. Notifications Collection
+    match /notifications/{notificationId} {
+      allow read: if isSignedIn() && existing().userId == request.auth.uid;
+      allow create: if isSignedIn() && incoming().actorId == request.auth.uid && isValidNotification(incoming());
+      allow delete: if isSignedIn() && existing().userId == request.auth.uid;
+      allow update: if isSignedIn() && existing().userId == request.auth.uid &&
+                    incoming().diff(existing()).affectedKeys().hasOnly(['isRead']);
+    }
+  }
+}
